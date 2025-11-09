@@ -1,18 +1,403 @@
-use image::GenericImageView;
 use mouse_position::mouse_position::Mouse;
 use std::{
     collections::HashMap,
+    num::NonZeroU64,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 use strum::IntoEnumIterator;
+use wgpu::util::DeviceExt;
+
+struct CompositeResources {
+    composite_pipeline: wgpu::ComputePipeline,
+    composite_bind_group_layout: wgpu::BindGroupLayout,
+    preview_pipeline: wgpu::ComputePipeline,
+    preview_bind_group_layout: wgpu::BindGroupLayout,
+}
+
+struct TextureCompositor {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+}
+
+struct TextureData {
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+impl TextureData {
+    fn empty() -> Self {
+        Self {
+            pixels: vec![0u8; 4], // 1x1 black pixel
+            width: 1,
+            height: 1,
+        }
+    }
+}
+
+impl TextureCompositor {
+    fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
+        Self { device, queue }
+    }
+
+    // Process a single channel for preview display
+    fn process_preview_texture(
+        &self,
+        resources: &CompositeResources,
+        input_data: &TextureData,
+        channel_index: u32,
+        invert: bool,
+        flip_h: bool,
+        flip_v: bool,
+    ) -> Vec<u8> {
+        let texture_size = wgpu::Extent3d {
+            width: input_data.width,
+            height: input_data.height,
+            depth_or_array_layers: 1,
+        };
+
+        // Create input texture
+        let input_texture = self.create_texture_with_data(
+            &input_data.pixels,
+            input_data.width,
+            input_data.height,
+            "Input",
+        );
+
+        // Create output texture
+        let output_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Preview Output"),
+            size: texture_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+
+        // Create config buffer
+        let config_data = [channel_index, invert as u32, flip_h as u32, flip_v as u32];
+
+        let config_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Preview Config Buffer"),
+                contents: bytemuck::cast_slice(&config_data),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+        // Create bind group
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Preview Bind Group"),
+            layout: &resources.preview_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &input_texture.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        &output_texture.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: config_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        // Execute compute shader
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Preview Encoder"),
+            });
+
+        {
+            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Preview Pass"),
+                timestamp_writes: None,
+            });
+
+            compute_pass.set_pipeline(&resources.preview_pipeline);
+            compute_pass.set_bind_group(0, &bind_group, &[]);
+            compute_pass.dispatch_workgroups(
+                (input_data.width + 7) / 8,
+                (input_data.height + 7) / 8,
+                1,
+            );
+        }
+
+        // Copy output to buffer and read back
+        self.read_texture_to_buffer(
+            encoder,
+            &output_texture,
+            input_data.width,
+            input_data.height,
+        )
+    }
+
+    fn composite_textures(
+        &self,
+        resources: &CompositeResources,
+        r_data: &TextureData,
+        g_data: &TextureData,
+        b_data: &TextureData,
+        a_data: &TextureData,
+        width: u32,
+        height: u32,
+        r_config: &ChannelConfig,
+        g_config: &ChannelConfig,
+        b_config: &ChannelConfig,
+        a_config: &ChannelConfig,
+    ) -> Vec<u8> {
+        let texture_size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+
+        // Create input textures (they may be different sizes)
+        let r_texture =
+            self.create_texture_with_data(&r_data.pixels, r_data.width, r_data.height, "R");
+        let g_texture =
+            self.create_texture_with_data(&g_data.pixels, g_data.width, g_data.height, "G");
+        let b_texture =
+            self.create_texture_with_data(&b_data.pixels, b_data.width, b_data.height, "B");
+        let a_texture =
+            self.create_texture_with_data(&a_data.pixels, a_data.width, a_data.height, "A");
+
+        // Create output texture
+        let output_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Output Texture"),
+            size: texture_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+
+        // Create uniform buffer with channel configs
+        let config_data = [
+            r_config.channel_index,
+            r_config.invert as u32,
+            r_config.flip_h as u32,
+            r_config.flip_v as u32,
+            g_config.channel_index,
+            g_config.invert as u32,
+            g_config.flip_h as u32,
+            g_config.flip_v as u32,
+            b_config.channel_index,
+            b_config.invert as u32,
+            b_config.flip_h as u32,
+            b_config.flip_v as u32,
+            a_config.channel_index,
+            a_config.invert as u32,
+            a_config.flip_h as u32,
+            a_config.flip_v as u32,
+        ];
+
+        let config_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Config Buffer"),
+                contents: bytemuck::cast_slice(&config_data),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+        // Create bind group
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Composite Bind Group"),
+            layout: &resources.composite_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&r_texture.create_view(
+                        &wgpu::wgt::TextureViewDescriptor {
+                            label: Some("Texture View (R)"),
+                            ..Default::default()
+                        },
+                    )),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&g_texture.create_view(
+                        &wgpu::wgt::TextureViewDescriptor {
+                            label: Some("Texture View (G)"),
+                            ..Default::default()
+                        },
+                    )),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&b_texture.create_view(
+                        &wgpu::wgt::TextureViewDescriptor {
+                            label: Some("Texture View (B)"),
+                            ..Default::default()
+                        },
+                    )),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&a_texture.create_view(
+                        &wgpu::wgt::TextureViewDescriptor {
+                            label: Some("Texture View (A)"),
+                            ..Default::default()
+                        },
+                    )),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&output_texture.create_view(
+                        &wgpu::wgt::TextureViewDescriptor {
+                            label: Some("Texture View (Output)"),
+                            ..Default::default()
+                        },
+                    )),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: config_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        // Execute compute shader
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Composite Encoder"),
+            });
+
+        {
+            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Composite Pass"),
+                timestamp_writes: None,
+            });
+
+            compute_pass.set_pipeline(&resources.composite_pipeline);
+            compute_pass.set_bind_group(0, &bind_group, &[]);
+            compute_pass.dispatch_workgroups((width + 7) / 8, (height + 7) / 8, 1);
+        }
+
+        self.read_texture_to_buffer(encoder, &output_texture, width, height)
+    }
+
+    fn read_texture_to_buffer(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let buffer_size = (width * height * 4) as u64;
+        let output_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Output Buffer"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &output_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * width),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.queue.submit(Some(encoder.finish()));
+
+        // Read back results
+        let buffer_slice = output_buffer.slice(..);
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
+            sender.send(result).unwrap();
+        });
+
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        pollster::block_on(receiver).unwrap().unwrap();
+
+        let data = buffer_slice.get_mapped_range();
+        let result = data.to_vec();
+        drop(data);
+        output_buffer.unmap();
+
+        result
+    }
+
+    fn create_texture_with_data(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        label: &str,
+    ) -> wgpu::Texture {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * width),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        texture
+    }
+}
+
+struct ChannelConfig {
+    channel_index: u32,
+    invert: bool,
+    flip_h: bool,
+    flip_v: bool,
+}
 
 fn main() -> eframe::Result {
-    env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
+    env_logger::init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([250.0, 250.0])
             .with_drag_and_drop(true),
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
     eframe::run_native(
@@ -97,12 +482,9 @@ impl Default for InputTexture {
         Self {
             path: None,
             handle: None,
-
             mouse_contained_last_frame: false,
-
             use_channel: Channel::R,
             label: String::new(),
-
             invert: false,
             flip_h: false,
             flip_v: false,
@@ -115,12 +497,9 @@ impl Clone for InputTexture {
         Self {
             path: None,
             handle: None,
-
             mouse_contained_last_frame: false,
-
             use_channel: self.use_channel,
             label: self.label.clone(),
-
             invert: self.invert,
             flip_h: self.flip_h,
             flip_v: self.flip_v,
@@ -154,7 +533,6 @@ impl Default for AppPreset {
 |  App  |
 \*-----*/
 
-#[derive(Default)]
 struct ChannelPackerApp {
     dropped_files: Vec<egui::DroppedFile>,
     hovering_files: Vec<egui::HoveredFile>,
@@ -171,10 +549,30 @@ struct ChannelPackerApp {
 
     saving_preset: bool,
     saving_preset_name: String,
+
+    compositor: Option<TextureCompositor>,
+}
+
+impl Default for ChannelPackerApp {
+    fn default() -> Self {
+        Self {
+            dropped_files: Vec::new(),
+            hovering_files: Vec::new(),
+            pending_file_load: None,
+            executor: async_executor::LocalExecutor::new(),
+            newly_dropped_files: false,
+            output_texture_handle: None,
+            current_preset: AppPreset::default(),
+            presets: HashMap::new(),
+            saving_preset: false,
+            saving_preset_name: String::new(),
+            compositor: None,
+        }
+    }
 }
 
 impl eframe::App for ChannelPackerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         while self.executor.try_tick() {}
 
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
@@ -189,7 +587,7 @@ impl eframe::App for ChannelPackerApp {
                             for (name, _preset) in self.presets.clone().iter() {
                                 ui.horizontal(|ui| {
                                     if ui.button(name).clicked() {
-                                        self.load_preset(ctx, name.as_str());
+                                        self.load_preset(ctx, name.as_str(), frame);
                                         ui.close();
                                     }
 
@@ -226,11 +624,13 @@ impl eframe::App for ChannelPackerApp {
                         ui,
                         Channel::R,
                         egui::Color32::from_rgb(255, 0, 0),
+                        frame,
                     );
                     self.draw_channel_texture_input(
                         ui,
                         Channel::G,
                         egui::Color32::from_rgb(0, 255, 0),
+                        frame,
                     );
                 });
                 ui.horizontal(|ui| {
@@ -238,17 +638,18 @@ impl eframe::App for ChannelPackerApp {
                         ui,
                         Channel::B,
                         egui::Color32::from_rgb(0, 0, 255),
+                        frame,
                     );
                     self.draw_channel_texture_input(
                         ui,
                         Channel::A,
                         egui::Color32::from_rgb(255, 255, 255),
+                        frame,
                     );
                 });
             });
             self.draw_output_texture(ui);
 
-            //> Saving preset layer
             if self.saving_preset {
                 let rect = ctx.content_rect();
                 let response =
@@ -311,17 +712,14 @@ impl eframe::App for ChannelPackerApp {
             }
         });
 
-        // Check for completed file loads at the very end
         if let Some((channel, result)) = self.pending_file_load.take() {
             if let Ok(mut guard) = result.try_lock() {
                 if let Some(path) = guard.take() {
-                    self.load_texture_into_channel(ctx, path, channel);
+                    self.load_texture_into_channel(ctx, path, channel, frame);
                 } else {
-                    // Put it back if not ready yet
                     self.pending_file_load = Some((channel, result.clone()));
                 }
             } else {
-                // Put it back if locked
                 self.pending_file_load = Some((channel, result));
             }
         }
@@ -344,6 +742,177 @@ impl ChannelPackerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = Self::default();
 
+        // Initialize GPU compositor
+        if let Some(wgpu_state) = &cc.wgpu_render_state {
+            let device = wgpu_state.device.clone();
+            let queue = wgpu_state.queue.clone();
+
+            // Create shader modules
+            let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Composite Shader"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../assets/composite.wgsl").into()),
+            });
+
+            let preview_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Preview Shader"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../assets/preview.wgsl").into()),
+            });
+
+            // Create bind group layout for composite
+            let composite_bind_group_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("Composite Bind Group Layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 4,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::StorageTexture {
+                                access: wgpu::StorageTextureAccess::WriteOnly,
+                                format: wgpu::TextureFormat::Rgba8Unorm,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 5,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: NonZeroU64::new(64),
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+
+            // Create bind group layout for preview
+            let preview_bind_group_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("Preview Bind Group Layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::StorageTexture {
+                                access: wgpu::StorageTextureAccess::WriteOnly,
+                                format: wgpu::TextureFormat::Rgba8Unorm,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: NonZeroU64::new(16),
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+
+            let composite_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Composite Pipeline Layout"),
+                    bind_group_layouts: &[&composite_bind_group_layout],
+                    push_constant_ranges: &[],
+                });
+
+            let preview_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Preview Pipeline Layout"),
+                    bind_group_layouts: &[&preview_bind_group_layout],
+                    push_constant_ranges: &[],
+                });
+
+            let composite_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("Composite Pipeline"),
+                    layout: Some(&composite_pipeline_layout),
+                    module: &composite_shader,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+
+            let preview_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("Preview Pipeline"),
+                    layout: Some(&preview_pipeline_layout),
+                    module: &preview_shader,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+
+            // Store resources
+            wgpu_state
+                .renderer
+                .write()
+                .callback_resources
+                .insert(CompositeResources {
+                    composite_pipeline,
+                    composite_bind_group_layout,
+                    preview_pipeline,
+                    preview_bind_group_layout,
+                });
+
+            app.compositor = Some(TextureCompositor::new(Arc::new(device), Arc::new(queue)));
+        }
+
         // Load presets
         app.presets = match cc.storage {
             Some(storage) => {
@@ -353,7 +922,7 @@ impl ChannelPackerApp {
             _ => Default::default(),
         };
 
-        return app;
+        app
     }
 
     fn save_preset(&mut self, name: &str) {
@@ -361,11 +930,11 @@ impl ChannelPackerApp {
             .insert(name.to_string(), self.current_preset.clone());
     }
 
-    fn load_preset(&mut self, ctx: &egui::Context, name: &str) {
+    fn load_preset(&mut self, ctx: &egui::Context, name: &str, frame: &eframe::Frame) {
         let mut channels_to_update: Vec<Channel> = vec![];
         if let Some(preset) = self.presets.get(name) {
             for (channel, tex) in self.current_preset.input_textures.iter_mut() {
-                let loading_tex = preset.input_textures.get(&channel.clone()).unwrap();
+                let loading_tex = preset.input_textures.get(&channel).unwrap();
 
                 let should_update = tex.use_channel != loading_tex.use_channel
                     || tex.invert != loading_tex.invert
@@ -373,7 +942,7 @@ impl ChannelPackerApp {
                     || tex.flip_v != loading_tex.flip_v;
 
                 if should_update {
-                    channels_to_update.push(channel.clone());
+                    channels_to_update.push(*channel);
                 }
 
                 tex.label = loading_tex.label.clone();
@@ -385,7 +954,7 @@ impl ChannelPackerApp {
         }
 
         for channel in channels_to_update.iter() {
-            self.update_input_texture(ctx, *channel);
+            self.update_input_texture(ctx, *channel, frame);
         }
     }
 
@@ -403,173 +972,183 @@ impl ChannelPackerApp {
         tex.path = None;
     }
 
-    fn load_texture_into_channel(&mut self, ctx: &egui::Context, path: PathBuf, channel: Channel) {
+    fn load_texture_into_channel(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        channel: Channel,
+        frame: &eframe::Frame,
+    ) {
         let tex = self
             .current_preset
             .input_textures
             .get_mut(&channel)
             .unwrap();
         tex.path = Some(path.clone());
-        self.update_input_texture(ctx, channel);
+        self.update_input_texture(ctx, channel, frame);
     }
 
-    fn load_input_texture(tex: &InputTexture) -> Option<image::DynamicImage> {
-        Some(
-            image::ImageReader::open(tex.path.clone()?)
-                .ok()?
-                .decode()
-                .ok()?,
-        )
+    fn load_input_image_raw(path: &PathBuf) -> Option<TextureData> {
+        let img = image::ImageReader::open(path).ok()?.decode().ok()?;
+        let rgba = img.to_rgba8();
+        let width = rgba.width();
+        let height = rgba.height();
+        Some(TextureData {
+            pixels: rgba.into_raw(),
+            width,
+            height,
+        })
     }
 
-    fn update_input_texture(&mut self, ctx: &egui::Context, channel: Channel) {
+    fn update_input_texture(
+        &mut self,
+        ctx: &egui::Context,
+        channel: Channel,
+        frame: &eframe::Frame,
+    ) {
+        let compositor = match &self.compositor {
+            Some(c) => c,
+            None => return,
+        };
+
         let tex = self
             .current_preset
             .input_textures
             .get_mut(&channel)
             .unwrap();
+
         if tex.path.is_none() {
             return;
         }
 
-        // let mut img = image::ImageReader::open(tex.path.clone().unwrap())
-        //     .unwrap()
-        //     .decode()
-        //     .unwrap();
-        let mut img = Self::load_input_texture(tex).unwrap();
+        // Load raw image data
+        let texture_data = match Self::load_input_image_raw(tex.path.as_ref().unwrap()) {
+            Some(data) => data,
+            None => return,
+        };
 
-        if tex.flip_h {
-            img.apply_orientation(image::metadata::Orientation::FlipHorizontal)
-        }
+        // Get resources
+        let wgpu_state = frame.wgpu_render_state().unwrap();
+        let binding = wgpu_state.renderer.read();
+        let resources = binding
+            .callback_resources
+            .get::<CompositeResources>()
+            .unwrap();
 
-        if tex.flip_v {
-            img.apply_orientation(image::metadata::Orientation::FlipVertical);
-        }
-
-        let rgba = img.to_rgba8();
-        let mut pixels = rgba.as_raw().clone();
-
-        for pixel in pixels.chunks_exact_mut(4) {
-            match tex.use_channel {
-                Channel::R => {
-                    let r = if tex.invert { 255 - pixel[0] } else { pixel[0] };
-                    pixel[0] = r;
-                    pixel[1] = 0;
-                    pixel[2] = 0;
-                    pixel[3] = 255;
-                }
-                Channel::G => {
-                    let g = if tex.invert { 255 - pixel[1] } else { pixel[1] };
-                    pixel[0] = 0;
-                    pixel[1] = g;
-                    pixel[2] = 0;
-                    pixel[3] = 255;
-                }
-                Channel::B => {
-                    let b = if tex.invert { 255 - pixel[2] } else { pixel[2] };
-                    pixel[0] = 0;
-                    pixel[1] = 0;
-                    pixel[2] = b;
-                    pixel[3] = 255;
-                }
-                Channel::A => {
-                    let a = if tex.invert { 255 - pixel[3] } else { pixel[3] };
-                    pixel[0] = a;
-                    pixel[1] = a;
-                    pixel[2] = a;
-                    pixel[3] = 255;
-                }
-            }
-        }
+        // Process on GPU
+        let preview_pixels = compositor.process_preview_texture(
+            &resources,
+            &texture_data,
+            tex.use_channel.get_index() as u32,
+            tex.invert,
+            tex.flip_h,
+            tex.flip_v,
+        );
 
         tex.handle = Some(ctx.load_texture(
             format!("channel_texture_{}", channel.as_str()),
             egui::ColorImage::from_rgba_unmultiplied(
-                [rgba.width() as usize, rgba.height() as usize],
-                &pixels, // correct owned bytes
+                [texture_data.width as usize, texture_data.height as usize],
+                &preview_pixels,
             ),
             egui::TextureOptions::default(),
         ));
 
-        self.update_output_texture(ctx);
+        self.update_output_texture_gpu(ctx, frame);
     }
 
-    fn update_output_texture(&mut self, ctx: &egui::Context) {
+    fn update_output_texture_gpu(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let compositor = match &self.compositor {
+            Some(c) => c,
+            None => return,
+        };
+
         let r_tex = self.current_preset.input_textures.get(&Channel::R).unwrap();
         let g_tex = self.current_preset.input_textures.get(&Channel::G).unwrap();
         let b_tex = self.current_preset.input_textures.get(&Channel::B).unwrap();
         let a_tex = self.current_preset.input_textures.get(&Channel::A).unwrap();
 
-        let r_img = Self::load_input_texture(&r_tex);
-        let g_img = Self::load_input_texture(&g_tex);
-        let b_img = Self::load_input_texture(&b_tex);
-        let a_img = Self::load_input_texture(&a_tex);
+        // Load raw image data
+        let r_data = r_tex
+            .path
+            .as_ref()
+            .and_then(Self::load_input_image_raw)
+            .unwrap_or_else(TextureData::empty);
+        let g_data = g_tex
+            .path
+            .as_ref()
+            .and_then(Self::load_input_image_raw)
+            .unwrap_or_else(TextureData::empty);
+        let b_data = b_tex
+            .path
+            .as_ref()
+            .and_then(Self::load_input_image_raw)
+            .unwrap_or_else(TextureData::empty);
+        let a_data = a_tex
+            .path
+            .as_ref()
+            .and_then(Self::load_input_image_raw)
+            .unwrap_or_else(TextureData::empty);
 
-        let mut width = 0;
-        let mut height = 0;
+        // Find maximum dimensions
+        let width = r_data
+            .width
+            .max(g_data.width)
+            .max(b_data.width)
+            .max(a_data.width);
+        let height = r_data
+            .height
+            .max(g_data.height)
+            .max(b_data.height)
+            .max(a_data.height);
 
-        for img in [&r_img, &g_img, &b_img, &a_img]
-            .into_iter()
-            .filter(|i| i.is_some())
-            .flatten()
-        {
-            width = width.max(img.width());
-            height = height.max(img.height());
+        if width == 0 || height == 0 {
+            return;
         }
 
-        #[inline]
-        fn ensure_size(
-            img: Option<image::DynamicImage>,
-            w: u32,
-            h: u32,
-            flip_h: bool,
-            flip_v: bool,
-        ) -> Option<image::DynamicImage> {
-            img.map(|mut i| {
-                if flip_h {
-                    i.apply_orientation(image::metadata::Orientation::FlipHorizontal);
-                }
-                if flip_v {
-                    i.apply_orientation(image::metadata::Orientation::FlipVertical);
-                }
-                i.resize_exact(w, h, image::imageops::FilterType::Nearest)
-            })
-        }
+        let r_config = ChannelConfig {
+            channel_index: r_tex.use_channel.get_index() as u32,
+            invert: r_tex.invert,
+            flip_h: r_tex.flip_h,
+            flip_v: r_tex.flip_v,
+        };
+        let g_config = ChannelConfig {
+            channel_index: g_tex.use_channel.get_index() as u32,
+            invert: g_tex.invert,
+            flip_h: g_tex.flip_h,
+            flip_v: g_tex.flip_v,
+        };
+        let b_config = ChannelConfig {
+            channel_index: b_tex.use_channel.get_index() as u32,
+            invert: b_tex.invert,
+            flip_h: b_tex.flip_h,
+            flip_v: b_tex.flip_v,
+        };
+        let a_config = ChannelConfig {
+            channel_index: a_tex.use_channel.get_index() as u32,
+            invert: a_tex.invert,
+            flip_h: a_tex.flip_h,
+            flip_v: a_tex.flip_v,
+        };
 
-        let r = ensure_size(r_img, width, height, r_tex.flip_h, r_tex.flip_v);
-        let g = ensure_size(g_img, width, height, g_tex.flip_h, g_tex.flip_v);
-        let b = ensure_size(b_img, width, height, b_tex.flip_h, b_tex.flip_v);
-        let a = ensure_size(a_img, width, height, a_tex.flip_h, a_tex.flip_v);
+        // Get resources
+        let wgpu_state = frame.wgpu_render_state().unwrap();
+        let binding = wgpu_state.renderer.read();
+        let resources = binding
+            .callback_resources
+            .get::<CompositeResources>()
+            .unwrap();
 
-        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-
-        #[inline]
-        fn get_pixel(x: u32, y: u32, img: &Option<image::DynamicImage>, tex: &InputTexture) -> u8 {
-            if let Some(i) = img {
-                let mut value = i.get_pixel(x, y)[tex.use_channel.get_index()];
-                if tex.invert {
-                    value = 255 - value;
-                }
-                return value;
-            } else {
-                return if tex.invert { 255 } else { 0 };
-            }
-        }
-
-        for y in 0..height {
-            for x in 0..width {
-                pixels.push(get_pixel(x, y, &r, &r_tex));
-                pixels.push(get_pixel(x, y, &g, &g_tex));
-                pixels.push(get_pixel(x, y, &b, &b_tex));
-                pixels.push(get_pixel(x, y, &a, &a_tex));
-            }
-        }
+        let output_pixels = compositor.composite_textures(
+            &resources, &r_data, &g_data, &b_data, &a_data, width, height, &r_config, &g_config,
+            &b_config, &a_config,
+        );
 
         self.output_texture_handle = Some(ctx.load_texture(
             "output_texture",
             egui::ColorImage::from_rgba_unmultiplied(
                 [width as usize, height as usize],
-                &pixels, // correct owned bytes
+                &output_pixels,
             ),
             egui::TextureOptions::default(),
         ));
@@ -580,6 +1159,7 @@ impl ChannelPackerApp {
         ui: &mut egui::Ui,
         channel: Channel,
         color: egui::Color32,
+        frame: &eframe::Frame,
     ) {
         egui::Frame::group(ui.style())
             .stroke(egui::Stroke::new(2.0, color))
@@ -589,8 +1169,6 @@ impl ChannelPackerApp {
                 let (rect, response) =
                     ui.allocate_exact_size(size, egui::Sense::click().union(egui::Sense::hover()));
 
-                //-! USE THIS FOR OUTPUT IMAGE INSTEAD, AND MAKE BACKGROUND BLACK DEFAULT
-                //-! USE THIS FOR OUTPUT IMAGE INSTEAD, AND MAKE BACKGROUND BLACK DEFAULT
                 egui::Image::new(egui::include_image!("../assets/transparent.png"))
                     .uv(egui::Rect::from_min_max(
                         egui::Pos2::ZERO,
@@ -598,8 +1176,6 @@ impl ChannelPackerApp {
                     ))
                     .texture_options(egui::TextureOptions::NEAREST_REPEAT)
                     .paint_at(ui, rect);
-                //-! USE THIS FOR OUTPUT IMAGE INSTEAD, AND MAKE BACKGROUND BLACK DEFAULT
-                //-! USE THIS FOR OUTPUT IMAGE INSTEAD, AND MAKE BACKGROUND BLACK DEFAULT
 
                 let tex = &self.current_preset.input_textures.get(&channel).unwrap();
                 if let Some(handle) = &tex.handle {
@@ -611,14 +1187,14 @@ impl ChannelPackerApp {
                     );
                 }
 
-                let combo_id = ui.make_persistent_id(("channel_select", channel.clone()));
+                let combo_id = ui.make_persistent_id(("channel_select", channel));
                 let combo_hovered_or_open = ui.rect_contains_pointer(rect)
                     || egui::Tooltip::was_tooltip_open_last_frame(ui.ctx(), combo_id);
 
                 let mouse_contained_last_frame = tex.mouse_contained_last_frame;
                 if mouse_contained_last_frame && self.newly_dropped_files {
                     let path = self.dropped_files.first().unwrap().path.clone().unwrap();
-                    self.load_texture_into_channel(ui.ctx(), path, channel.clone());
+                    self.load_texture_into_channel(ui.ctx(), path, channel, frame);
                 }
 
                 if let Some(_file) = self.hovering_files.first() {
@@ -633,8 +1209,10 @@ impl ChannelPackerApp {
                         }
                         let inner = i.viewport().inner_rect.unwrap();
 
-                        if rect.contains((mouse_position.unwrap() - inner.left_top()).to_pos2()) {
-                            contained = true;
+                        if let Some(mouse_pos) = mouse_position {
+                            if rect.contains((mouse_pos - inner.left_top()).to_pos2()) {
+                                contained = true;
+                            }
                         }
                     });
 
@@ -669,12 +1247,12 @@ impl ChannelPackerApp {
                             let mut any_changed: bool = false;
 
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
-                                for channel in Channel::iter() {
+                                for ch in Channel::iter() {
                                     if ui
                                         .radio_value(
                                             &mut tex.use_channel,
-                                            channel,
-                                            channel.as_str().to_uppercase(),
+                                            ch,
+                                            ch.as_str().to_uppercase(),
                                         )
                                         .changed()
                                     {
@@ -699,7 +1277,7 @@ impl ChannelPackerApp {
                                 .changed();
 
                             if any_changed {
-                                self.update_input_texture(ui.ctx(), channel);
+                                self.update_input_texture(ui.ctx(), channel, frame);
                             }
                         },
                     );
@@ -710,7 +1288,7 @@ impl ChannelPackerApp {
                             .layout(egui::Layout::left_to_right(egui::Align::BOTTOM)),
                         |ui| {
                             if ui.button("Remove").clicked() {
-                                self.unload_texture_from_channel(channel.clone());
+                                self.unload_texture_from_channel(channel);
                             }
                         },
                     );
@@ -726,14 +1304,12 @@ impl ChannelPackerApp {
                 }
 
                 if response.clicked() {
-                    let channel_clone = channel.clone();
+                    let channel_clone = channel;
                     let result = std::sync::Arc::new(std::sync::Mutex::new(None));
                     let result_clone = result.clone();
 
-                    // Store the pending operation
                     self.pending_file_load = Some((channel_clone, result.clone()));
 
-                    // Spawn async file dialog (non-blocking)
                     let ctx = ui.ctx().clone();
                     let task = async move {
                         if let Some(file) = rfd::AsyncFileDialog::new()
@@ -742,29 +1318,15 @@ impl ChannelPackerApp {
                             .await
                         {
                             *result_clone.lock().unwrap() = Some(file.path().to_path_buf());
-                            ctx.request_repaint(); // Trigger UI update
+                            ctx.request_repaint();
                         }
                     };
 
                     self.executor.spawn(task).detach();
                 }
-
-                let mut completed_load = None;
-                if let Some((channel, result)) = &self.pending_file_load {
-                    if let Ok(mut guard) = result.try_lock() {
-                        if let Some(path) = guard.take() {
-                            completed_load = Some((*channel, path));
-                        }
-                    }
-                }
-
-                // Now process the completed load without borrowing self
-                if let Some((channel, path)) = completed_load {
-                    self.pending_file_load = None;
-                    self.load_texture_into_channel(ui.ctx(), path, channel);
-                }
             });
     }
+
     fn draw_output_texture(&mut self, ui: &mut egui::Ui) {
         egui::Frame::group(ui.style())
             .stroke(egui::Stroke::new(
@@ -799,7 +1361,6 @@ impl ChannelPackerApp {
     fn collect_files(&mut self, ctx: &egui::Context) {
         self.newly_dropped_files = false;
 
-        // Collect dropped files:
         let dropped_png_files: Vec<egui::DroppedFile> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -823,21 +1384,19 @@ impl ChannelPackerApp {
             self.newly_dropped_files = true;
         }
 
-        // Collect hovering files:
         ctx.input(|i| {
             self.hovering_files = i
                 .raw
                 .hovered_files
                 .iter()
                 .filter_map(|f| {
-                    // Safely check for a .png extension:
                     match f
                         .path
                         .as_ref()
                         .and_then(|p| p.extension())
                         .and_then(|e| e.to_str())
                     {
-                        Some("png") => Some(f.clone()), // clone the DroppedFile itself
+                        Some("png") => Some(f.clone()),
                         _ => None,
                     }
                 })
