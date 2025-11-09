@@ -1,0 +1,19 @@
+[package]
+name = "channel_packer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.33.0", features = ["persistence", "wgpu"] }
+egui = "0.33.0"
+egui_extras = { version = "0.33.0", features = ["image"] }
+
+env_logger = "0.11.8"
+async-executor = "1.13.3"
+futures-lite = "2.6.1"
+rfd = "0.15.4"
+
+serde = { version = "1.0.228", features = ["derive"] }
+image = { version = "0.25.8", features = ["png"] }
+strum = { version = "0.27.2", features = ["derive"] }
+mouse_position = "0.1.4"
